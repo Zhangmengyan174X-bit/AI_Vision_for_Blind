@@ -453,76 +453,83 @@ onObjectDetected(modelObjects: DetectedObject[]): void {
   }
 
   async initCamera(): Promise<void> {
-  if (!this.isRecognitionPageActive || this.isAppInBackground || this.isPreviewing || this.isCameraInitializing) {
-    return;
-  }
-  if (!this.previewSurfaceId) return;
-
-  this.isCameraInitializing = true;
-  try {
-    const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
-    this.cameraManager = camera.getCameraManager(context);
-    const cameras = this.cameraManager.getSupportedCameras();
-    const backCamera = cameras.find(cam => cam.cameraPosition === camera.CameraPosition.CAMERA_POSITION_BACK) || cameras[0];
-    if (!backCamera) return;
-
-    this.cameraInput = this.cameraManager.createCameraInput(backCamera);
-    await this.cameraInput.open();
-
-    const outputCapability = this.cameraManager.getSupportedOutputCapability(backCamera, camera.SceneMode.NORMAL_PHOTO);
-
-    // 【核心修复 1】优先寻找 720p 的尺寸，不要用 2304 这种超大图，减轻 CPU 和缓冲区压力
-    let previewProfile = outputCapability.previewProfiles[0];
-    let targetSize: image.Size = { width: 1280, height: 720 };
-    for (let i = 0; i < outputCapability.previewProfiles.length; i++) {
-      const p = outputCapability.previewProfiles[i];
-      // 找最接近 720p 的
-      if (Math.abs(p.size.width * p.size.height - targetSize.width * targetSize.height) <
-        Math.abs(previewProfile.size.width * previewProfile.size.height - targetSize.width * targetSize.height)) {
-        previewProfile = p;
-      }
+    if (!this.isRecognitionPageActive || this.isAppInBackground || this.isPreviewing || this.isCameraInitializing) {
+      return;
     }
+    if (!this.previewSurfaceId) return;
 
-    this.previewOutput = this.cameraManager.createPreviewOutput(previewProfile, this.previewSurfaceId);
-    const receiverSize: image.Size = { width: previewProfile.size.width, height: previewProfile.size.height };
+    this.isCameraInitializing = true;
+    try {
+      const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
+      this.cameraManager = camera.getCameraManager(context);
+      const cameras = this.cameraManager.getSupportedCameras();
+      const backCamera = cameras.find(cam => cam.cameraPosition === camera.CameraPosition.CAMERA_POSITION_BACK) || cameras[0];
+      if (!backCamera) return;
 
-    // 【核心修复 2】缓冲区容量从 8 改成 2，加快淘汰旧帧的速度
-    this.imageReceiver = image.createImageReceiver(receiverSize, image.ImageFormat.JPEG, 2);
-    this.receiverSurfaceId = await this.imageReceiver.getReceivingSurfaceId();
+      this.cameraInput = this.cameraManager.createCameraInput(backCamera);
+      await this.cameraInput.open();
 
-    this.imageReceiver.on('imageArrival', () => {
-      this.imageReceiver?.readNextImage((err: BusinessError, nextImage: image.Image) => {
-        if (err || !nextImage) return;
-        const now = Date.now();
-        // 只要还没到 800ms，或者正在识别，直接把这张图片扔掉（释放资源），不排队
-        if (now - this.lastDetectTime < this.detectInterval || this.isDetecting) {
-          nextImage.release(); return;
+      const outputCapability = this.cameraManager.getSupportedOutputCapability(backCamera, camera.SceneMode.NORMAL_PHOTO);
+
+      // 寻找最接近 720p 的尺寸
+      let previewProfile = outputCapability.previewProfiles[0];
+      let targetSize: image.Size = { width: 1280, height: 720 };
+      for (let i = 0; i < outputCapability.previewProfiles.length; i++) {
+        const p = outputCapability.previewProfiles[i];
+        if (Math.abs(p.size.width * p.size.height - targetSize.width * targetSize.height) <
+          Math.abs(previewProfile.size.width * previewProfile.size.height - targetSize.width * targetSize.height)) {
+          previewProfile = p;
         }
-        this.lastDetectTime = now;
-        this.isDetecting = true;
-        this.detectObject(nextImage).finally(() => {
-          this.isDetecting = false;
-          nextImage.release();
+      }
+
+      this.previewOutput = this.cameraManager.createPreviewOutput(previewProfile, this.previewSurfaceId);
+      const receiverSize: image.Size = { width: previewProfile.size.width, height: previewProfile.size.height };
+
+      // 缓冲区容量设为 2
+      this.imageReceiver = image.createImageReceiver(receiverSize, image.ImageFormat.JPEG, 2);
+      this.receiverSurfaceId = await this.imageReceiver.getReceivingSurfaceId();
+
+      // 【核心修复】强制清空相机堆积的帧
+      this.imageReceiver.on('imageArrival', () => {
+        // 如果正在识别，或者还没到间隔时间，直接强制读取最新帧并丢弃，防止缓冲区溢出
+        if (this.isDetecting || (Date.now() - this.lastDetectTime < this.detectInterval)) {
+          this.imageReceiver?.readNextImage((err, discardedImage) => {
+            if (!err && discardedImage) {
+              discardedImage.release();
+            }
+          });
+          return;
+        }
+
+        this.imageReceiver?.readNextImage((err: BusinessError, nextImage: image.Image) => {
+          if (err || !nextImage) return;
+
+          this.lastDetectTime = Date.now();
+          this.isDetecting = true;
+
+          this.detectObject(nextImage).finally(() => {
+            this.isDetecting = false;
+            nextImage.release();
+          });
         });
       });
-    });
 
-    this.receiverOutput = this.cameraManager.createPreviewOutput(previewProfile, this.receiverSurfaceId);
-    this.captureSession = this.cameraManager.createSession(camera.SceneMode.NORMAL_PHOTO) as camera.Session;
-    this.captureSession.beginConfig();
-    this.captureSession.addInput(this.cameraInput);
-    this.captureSession.addOutput(this.previewOutput);
-    this.captureSession.addOutput(this.receiverOutput);
-    await this.captureSession.commitConfig();
-    await this.captureSession.start();
-    this.isPreviewing = true;
-  } catch (err) {
-    console.error(`[Camera] 初始化失败: ${JSON.stringify(err)}`);
-    await this.releaseCamera();
-  } finally {
-    this.isCameraInitializing = false;
+      this.receiverOutput = this.cameraManager.createPreviewOutput(previewProfile, this.receiverSurfaceId);
+      this.captureSession = this.cameraManager.createSession(camera.SceneMode.NORMAL_PHOTO) as camera.Session;
+      this.captureSession.beginConfig();
+      this.captureSession.addInput(this.cameraInput);
+      this.captureSession.addOutput(this.previewOutput);
+      this.captureSession.addOutput(this.receiverOutput);
+      await this.captureSession.commitConfig();
+      await this.captureSession.start();
+      this.isPreviewing = true;
+    } catch (err) {
+      console.error(`[Camera] 初始化失败: ${JSON.stringify(err)}`);
+      await this.releaseCamera();
+    } finally {
+      this.isCameraInitializing = false;
+    }
   }
-}
 
   async releaseCamera(): Promise<void> {
     if (this.imageReceiver) {
