@@ -46,7 +46,7 @@ struct Index {
     if (objects.length === 0) return;
 
     // 1. 过滤掉常见误识别物品，以及太小的噪点
-    const ignoreLabels = ['冰箱', '电视', '微波炉', '烤箱', '床', '马桶', '水槽'];
+    const ignoreLabels: string[] = [];
     objects = objects.filter(obj => {
       const isIgnored = ignoreLabels.includes(obj.label);
       const isTooSmall = (obj.box.width * obj.box.height) < 0.03;
@@ -101,7 +101,7 @@ struct Index {
         }
       }
 
-      const isVehicle = ['汽车', '自行车', '摩托车', '公交车', '卡车'].includes(obj.label);
+      const isVehicle = ['汽车', '两轮车'].includes(obj.label);
       if (obj.label === '人' || isVehicle) {
         threatScore += 30;
       }

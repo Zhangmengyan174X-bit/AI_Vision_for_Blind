@@ -9,4 +9,7 @@
 /.clang-format
 /.clang-tidy
 **/.test
-/.appanalyzer
+/.appanalyzerentry/build-profile.json5
+
+.DS_Store
+*.bak.ets

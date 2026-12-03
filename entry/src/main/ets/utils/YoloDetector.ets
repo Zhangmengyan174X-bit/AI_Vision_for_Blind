@@ -4,20 +4,15 @@ import { hilog } from '@kit.PerformanceAnalysisKit';
 import { common } from '@kit.AbilityKit';
 import { BusinessError } from '@kit.BasicServicesKit';
 
-// COCO 80类标签
-const COCO_LABELS: string[] = [
-  '人', '自行车', '汽车', '摩托车', '飞机', '公交车', '火车', '卡车', '船',
-  '红绿灯', '消防栓', '停止标志', '停车计时器', '长椅', '鸟', '猫', '狗',
-  '马', '羊', '牛', '大象', '熊', '斑马', '长颈鹿', '背包', '雨伞',
-  '手提包', '领带', '行李箱', '飞盘', '滑雪板', '单板滑雪', '运动球',
-  '风筝', '棒球棒', '棒球手套', '滑板', '冲浪板', '网球拍', '瓶子',
-  '红酒杯', '杯子', '叉子', '刀', '勺子', '碗', '香蕉', '苹果',
-  '三明治', '橙子', '西兰花', '胡萝卜', '热狗', '披萨', '甜甜圈',
-  '蛋糕', '椅子', '沙发', '盆栽', '床', '餐桌', '马桶', '电视',
-  '笔记本电脑', '鼠标', '遥控器', '键盘', '手机', '微波炉', '烤箱',
-  '烤面包机', '水槽', '冰箱', '书', '时钟', '花瓶', '剪刀', '泰迪熊',
-  '吹风机', '牙刷'
+const NUM_BOXES = 8400;
+const NUM_CLASSES = 10;
+const CONF_THRESHOLD = 0.25;
+
+const TANBU_LABELS: string[] = [
+  '人', '汽车', '两轮车', '锥桶', '围挡',
+  '台阶', '路沿', '杆子', '墙与门', '其他障碍物'
 ];
+
 
 export interface BoundingBox {
   left: number;
@@ -31,12 +26,14 @@ export interface DetectedObject {
   labelId: number;
   score: number;
   box: BoundingBox;
+  speechText?: string;
+  queuedAt?: number; // 【新增】用于记录入队时间
 }
 
 export class YoloDetector {
   private model: mindSporeLite.Model | null = null;
   private context: common.UIAbilityContext;
-  private readonly MODEL_NAME: string = 'yolov8n.ms';
+  private readonly MODEL_NAME: string = 'tanbu10-yolov8n.ms';
   private readonly INPUT_SIZE: number = 640;
 
   constructor(context: common.UIAbilityContext) {
@@ -44,172 +41,172 @@ export class YoloDetector {
   }
 
   async loadModel(): Promise<boolean> {
+    if (TANBU_LABELS.length !== NUM_CLASSES) {
+      hilog.error(0xFF00, 'YoloDetector', '类别映射表异常');
+      return false;
+    }
+
+    // 【新增日志提示】提醒开发者在真机上看 Log 确认
+    hilog.info(0xFF00, 'YoloDetector', '类别表校验通过：10 类路障模型');
     try {
-      const rawFileContent: Uint8Array =
-        await this.context.resourceManager.getRawFileContent(this.MODEL_NAME);
-      const modelBuffer: ArrayBuffer = rawFileContent.buffer as ArrayBuffer;
+      const rawFileContent: Uint8Array = await this.context.resourceManager.getRawFileContent(this.MODEL_NAME);
+
+      // 【内存修复】使用 slice 确保拿到纯净的 buffer
+      const modelBytes = rawFileContent.slice();
+      const modelBuffer = modelBytes.buffer as ArrayBuffer;
 
       const cpuConfig: mindSporeLite.CpuDevice = {
         threadNum: 4,
         threadAffinityMode: mindSporeLite.ThreadAffinityMode.BIG_CORES_FIRST,
         precisionMode: 'enforce_fp32'
       };
-
-      const msContext: mindSporeLite.Context = {
-        target: ['cpu'],
-        cpu: cpuConfig
-      };
+      const msContext: mindSporeLite.Context = { target: ['cpu'], cpu: cpuConfig };
 
       this.model = await mindSporeLite.loadModelFromBuffer(modelBuffer, msContext);
-      hilog.info(0xFF00, 'YoloDetector', '模型加载成功（CPU）');
+      hilog.info(0xFF00, 'YoloDetector', '探步 10 类模型加载成功（CPU）');
       return true;
     } catch (error) {
       const e = error as BusinessError;
-      hilog.error(0xFF00, 'YoloDetector',
-        `模型加载失败: code=${e.code}, message=${e.message}`);
+      hilog.error(0xFF00, 'YoloDetector', `模型加载失败: code=${e.code}, message=${e.message}`);
       return false;
     }
   }
 
   async detect(inputBuffer: Float32Array): Promise<DetectedObject[]> {
-    if (this.model === null) {
-      hilog.error(0xFF00, 'YoloDetector', '模型未加载');
-      return [];
-    }
-
-    if (!inputBuffer) {
-      hilog.error(0xFF00, 'YoloDetector', 'inputBuffer 为 undefined');
-      return [];
-    }
+    if (this.model === null || !inputBuffer) return [];
 
     try {
       const modelInputs: mindSporeLite.MSTensor[] = this.model.getInputs();
+      if (!modelInputs || modelInputs.length === 0) return [];
 
-      if (!modelInputs || modelInputs.length === 0) {
-        hilog.error(0xFF00, 'YoloDetector', 'getInputs 返回空');
+      // 【内存修复】输入同样使用 slice
+      // 【核心修复】强制校验输入长度，必须是 3 * 640 * 640 = 1228800
+      if (inputBuffer.length !== 3 * 640 * 640) {
+        hilog.error(0xFF00, 'YoloDetector', `输入长度错误: ${inputBuffer.length}`);
         return [];
       }
 
-      const inputTensor = modelInputs[0];
-      if (!inputTensor) {
-        hilog.error(0xFF00, 'YoloDetector', 'modelInputs[0] 为 undefined');
+      // 【新增】校验 Tensor Shape
+      const inputShape = modelInputs[0].shape;
+      if (inputShape.length !== 4 || inputShape[0] !== 1 || inputShape[1] !== 3 || inputShape[2] !== 640 || inputShape[3] !== 640) {
+        hilog.error(0xFF00, 'YOLO', `输入 Tensor 形状异常: ${inputShape.join(',')}`);
         return [];
       }
 
-      inputTensor.setData(inputBuffer.buffer);
+      const inputData = inputBuffer.slice();
+      modelInputs[0].setData(inputData.buffer as ArrayBuffer);
 
       const outputs: mindSporeLite.MSTensor[] = await this.model.predict(modelInputs);
+      if (!outputs || outputs.length === 0) return [];
 
-      if (!outputs || outputs.length === 0) {
-        hilog.error(0xFF00, 'YoloDetector', 'predict 输出为空');
+      const output = outputs[0];
+      const shape = output.shape;
+
+      // 【输出校验】严格检查 [1, 605, 8400]
+      if (shape.length !== 3 || shape[0] !== 1 || shape[1] !== NUM_CLASSES + 4 || shape[2] !== NUM_BOXES) {
+        hilog.error(0xFF00, 'YOLO', `输出结构异常: ${shape.join(',')}`);
         return [];
       }
 
       return this.parseOutput(outputs);
     } catch (error) {
       const e = error as BusinessError;
-      hilog.error(0xFF00, 'YoloDetector',
-        `推理失败: code=${e.code}, message=${e.message}`);
+      hilog.error(0xFF00, 'YoloDetector', `推理失败: code=${e.code}, message=${e.message}`);
       return [];
     }
   }
 
-  /**
-   * YOLOv8 输出格式：[1, 84, 8400]
-   * 84 = 4 坐标 + 80 类别，没有单独置信度
-   * 注意：数据是转置的，按列访问
-   */
   private parseOutput(outputs: mindSporeLite.MSTensor[]): DetectedObject[] {
     if (!outputs || outputs.length === 0) return [];
-
     const rawData = outputs[0].getData();
-    if (!rawData) {
-      hilog.error(0xFF00, 'YoloDetector', 'getData 返回 undefined');
-      return [];
-    }
+    if (!rawData) return [];
 
     const outputData = new Float32Array(rawData);
+    const expectedLength = (NUM_CLASSES + 4) * NUM_BOXES;
+    if (outputData.length !== expectedLength) {
+      hilog.error(0xFF00, 'YOLO', `输出数据长度异常: ${outputData.length}, 预期: ${expectedLength}`);
+      return [];
+    }
     const results: DetectedObject[] = [];
-    const numClasses = 80;
-    const numBoxes = 8400;
 
-    // 1. 遍历 8400 个框，提取分数 > 0.45 的目标
-    for (let i = 0; i < numBoxes; i++) {
+
+    for (let i = 0; i < NUM_BOXES; i++) {
       let maxClassScore = 0;
       let maxClassId = -1;
-      for (let c = 0; c < numClasses; c++) {
-        const classScore = outputData[(4 + c) * numBoxes + i];
+
+      for (let c = 0; c < NUM_CLASSES; c++) {
+        const classScore = outputData[(4 + c) * NUM_BOXES + i];
         if (classScore > maxClassScore) {
           maxClassScore = classScore;
           maxClassId = c;
         }
       }
 
-      if (maxClassScore < 0.45) continue;
+      if (maxClassScore < CONF_THRESHOLD || maxClassId < 0) continue;
 
-      const cx = outputData[0 * numBoxes + i] / this.INPUT_SIZE;
-      const cy = outputData[1 * numBoxes + i] / this.INPUT_SIZE;
-      const w = outputData[2 * numBoxes + i] / this.INPUT_SIZE;
-      const h = outputData[3 * numBoxes + i] / this.INPUT_SIZE;
+      let label = '障碍物';
+      if (maxClassId < TANBU_LABELS.length) {
+        label = TANBU_LABELS[maxClassId];
+      }
 
-      const box: BoundingBox = {
-        left: cx - w / 2,
-        top: cy - h / 2,
-        width: w,
-        height: h
-      };
+      // 坐标除以 640
+      const cx = outputData[0 * NUM_BOXES + i] / this.INPUT_SIZE;
+      const cy = outputData[1 * NUM_BOXES + i] / this.INPUT_SIZE;
+      const w = outputData[2 * NUM_BOXES + i] / this.INPUT_SIZE;
+      const h = outputData[3 * NUM_BOXES + i] / this.INPUT_SIZE;
+
+      if (w <= 0 || h <= 0 || w > 1.5 || h > 1.5) continue;
 
       results.push({
-        label: COCO_LABELS[maxClassId] || `物体${maxClassId}`,
+        label: label,
         labelId: maxClassId,
         score: maxClassScore,
-        box: box
+        box: { left: cx - w / 2, top: cy - h / 2, width: w, height: h }
       });
     }
 
-    hilog.info(0xFF00, 'YoloDetector', `NMS前解析出 ${results.length} 个目标`);
-
-    // 2. 【核心】按置信度从高到低排序（标准 YOLO 流程）
     results.sort((a, b) => b.score - a.score);
 
-    // 3. 【核心】NMS 非极大值抑制（合并重叠框）
+
+    // 【诊断日志】在控制台打印最高分的物体
+    if (results.length > 0) {
+      console.info(`[探步识别] 发现目标：${results[0].label}，置信度：${results[0].score.toFixed(3)}，本帧共发现：${results.length} 个候选`);
+    }
+
+    // 【性能优化】限制候选框数量，防止 CPU 卡顿
+    const candidates = results.slice(0, 300);
     const nmsResults: DetectedObject[] = [];
-    for (let i = 0; i < results.length; i++) {
+
+    for (let i = 0; i < candidates.length; i++) {
       let keep = true;
       for (let j = 0; j < nmsResults.length; j++) {
-        // 计算两个框的 IoU（交并比）
-        const boxA = results[i].box;
-        const boxB = nmsResults[j].box;
+        if (candidates[i].labelId === nmsResults[j].labelId) {
+          const boxA = candidates[i].box;
+          const boxB = nmsResults[j].box;
 
-        const xA = Math.max(boxA.left, boxB.left);
-        const yA = Math.max(boxA.top, boxB.top);
-        const xB = Math.min(boxA.left + boxA.width, boxB.left + boxB.width);
-        const yB = Math.min(boxA.top + boxA.height, boxB.top + boxB.height);
+          const xA = Math.max(boxA.left, boxB.left);
+          const yA = Math.max(boxA.top, boxB.top);
+          const xB = Math.min(boxA.left + boxA.width, boxB.left + boxB.width);
+          const yB = Math.min(boxA.top + boxA.height, boxB.top + boxB.height);
 
-        const interArea = Math.max(0, xB - xA) * Math.max(0, yB - yA);
-        const iou = interArea / (boxA.width * boxA.height + boxB.width * boxB.height - interArea);
+          const interArea = Math.max(0, xB - xA) * Math.max(0, yB - yA);
+          const unionArea = boxA.width * boxA.height + boxB.width * boxB.height - interArea;
+          const iou = unionArea > 0 ? interArea / unionArea : 0;
 
-        // 如果重叠度超过 0.45，说明是同一个物体，丢弃置信度低的那个（即当前的 results[i]）
-        if (iou > 0.45) {
-          keep = false;
-          break;
+          if (iou > 0.45) {
+            keep = false;
+            break;
+          }
         }
       }
       if (keep) {
-        nmsResults.push(results[i]);
+        nmsResults.push(candidates[i]);
       }
     }
-
-    hilog.info(0xFF00, 'YoloDetector', `NMS后剩余 ${nmsResults.length} 个目标`);
-
-    // 返回去重且按置信度排序后的结果
     return nmsResults;
   }
 
   release(): void {
-    if (this.model !== null) {
-      this.model = null;
-      hilog.info(0xFF00, 'YoloDetector', '模型已释放');
-    }
+    if (this.model !== null) this.model = null;
   }
 }
