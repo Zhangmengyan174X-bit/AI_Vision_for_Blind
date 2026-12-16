@@ -26,7 +26,7 @@ export struct RecognitionPage {
             .width(9)
             .height(9)
             .backgroundColor(AppColors.sage)
-          Text('识别进行中')
+          Text('避障检测中')
             .fontSize(14)
             .fontColor(AppColors.sageDeep)
             .margin({ left: 8 })
@@ -38,7 +38,7 @@ export struct RecognitionPage {
         BreathingCircle()
           .margin({ top: 64 })
 
-        Text('正在识别环境')
+        Text('正在检测前方障碍物')
           .fontSize(26)
           .fontWeight(FontWeight.Bold)
           .fontColor(AppColors.ink)

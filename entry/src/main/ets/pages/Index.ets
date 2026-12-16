@@ -61,14 +61,11 @@ struct Index {
   private privacyController: CustomDialogController | null = null
 
   private getObjectPriority(obj: DetectedObject): number {
-    const vehicleLabels = [
-      '汽车', '摩托车', '自行车', '公交车', '卡车', '出租车', '厢式货车', '救护车', '车辆', '陆地交通工具'
-    ];
-    const humanLabels = ['人', '男人', '女人', '男孩', '女孩'];
-
+    const vehicleLabels = ['汽车', '摩托车', '自行车', '公交车', '卡车'];
+    const humanLabels = ['人'];
     if (vehicleLabels.includes(obj.label)) return 3;
     if (humanLabels.includes(obj.label)) return 2;
-
+    if (obj.label === '不明障碍物') return 2;
     const centerX = obj.box.left + obj.box.width / 2;
     if (centerX >= 0.3 && centerX <= 0.7) return 1;
     return 0;
@@ -123,153 +120,137 @@ struct Index {
     return restored;
   }
 
-onObjectDetected(modelObjects: DetectedObject[]): void {
-  // 1. 先进行坐标还原
-  const objects = this.restoreLetterboxBoxes(modelObjects);
+  onObjectDetected(modelObjects: DetectedObject[]): void {
+    const objects = this.restoreLetterboxBoxes(modelObjects);
+    const now = Date.now();
 
-  const now = Date.now();
-  const allowedLabels = [
-    '人', '男人', '女人', '男孩', '女孩',
-    '汽车', '自行车', '摩托车', '公交车', '卡车', '出租车', '厢式货车', '救护车', '车辆', '陆地交通工具',
-    '椅子', '沙发', '餐桌', '门', '楼梯', '停车标志', '交通标志', '交通信号灯', '红绿灯', '长椅',
-    '盒子', '瓶子', '背包', '行李和包', '桌子', '凳子', '垃圾桶', '花盆', '手提箱', '玩具', '工具', '梯子', '架子', '柜子'
-  ];
+    // COCO 80 类中属于避障核心的标签
+    const allowedLabels: string[] = [
+      '人', '自行车', '汽车', '摩托车', '公交车', '卡车',
+      '红绿灯', '停止标志', '长椅', '瓶子', '杯子', '椅子', '餐桌'
+    ];
 
-  const validObjects: DetectedObject[] = [];
+    const validObjects: DetectedObject[] = [];
 
-  for (let i = 0; i < objects.length; i++) {
-    const obj = objects[i];
+    for (let i = 0; i < objects.length; i++) {
+      const obj = objects[i];
+      if (!Number.isFinite(obj.score) || obj.box.width <= 0 || obj.box.height <= 0) continue;
 
-    // 基础数据校验
-    if (!Number.isFinite(obj.score) || obj.box.width <= 0 || obj.box.height <= 0) continue;
+      const area = obj.box.width * obj.box.height;
+      const centerX = obj.box.left + obj.box.width / 2;
+      const centerY = obj.box.top + obj.box.height / 2;
 
-    const area = obj.box.width * obj.box.height;
-    const centerX = obj.box.left + obj.box.width / 2;
-    const centerY = obj.box.top + obj.box.height / 2;
+      // 白名单：高置信度报具体名称，中置信度报“不明障碍物”
+      if (allowedLabels.includes(obj.label)) {
+        if (obj.score >= 0.45 && area >= 0.005) {
+          validObjects.push(obj);
+          continue;
+        }
+        continue;
+      }
 
-    // 一级：已知且置信度较高
-    if (allowedLabels.includes(obj.label) && obj.score >= 0.25 && area >= 0.005) {
-      validObjects.push(obj);
-      continue;
-    }
-
-    // 二级：兜底（只要大于 0.03 分且面积大于 1.5%，不管它是什么，只要在中间就报）
-    const inCenter = centerX > 0.10 && centerX < 0.90;
-    const inFront = centerY > 0.20;
-    const largeEnough = area >= 0.015;
-    const enoughConfidence = obj.score >= 0.03;
-
-    if (enoughConfidence && largeEnough && inCenter && inFront) {
-      obj.label = '不明障碍物';
-      validObjects.push(obj);
-      console.info(`[兜底命中] 原类别=${obj.label}, score=${obj.score.toFixed(3)}, area=${area.toFixed(4)}`);
-    }
-  }
-
-  if (validObjects.length === 0) {
-    this.processQueue();
-    return;
-  }
-
-  // 冲撞检测逻辑（保留原有，但过滤掉了不明障碍物）
-  let hasDanger = false;
-  let dangerSpeech = '';
-
-  for (let i = 0; i < validObjects.length; i++) {
-    const obj = validObjects[i];
-    const currentArea = obj.box.width * obj.box.height;
-    const centerX = obj.box.left + obj.box.width / 2;
-    const posX = centerX < 0.33 ? 'L' : (centerX > 0.67 ? 'R' : 'C');
-    const trackKey = `${obj.label}_${posX}`;
-
-    const lastState = this.lastObjectState.get(trackKey);
-    let growthRate = 0;
-    let previousDangerCount = 0;
-
-    if (lastState && this.isPhoneStable) {
-      const timeDiff = now - (lastState.get('time') || 0);
-      if (timeDiff > 0 && timeDiff < 1000) {
-        const lastArea = lastState.get('area') || 0.01;
-        growthRate = (Math.sqrt(currentArea) - Math.sqrt(lastArea)) / Math.sqrt(lastArea);
-        previousDangerCount = lastState.get('dangerCount') || 0;
+      // 非白名单：低置信度噪点直接丢弃，不做兜底
+      // 只有置信度较高且面积较大时，才作为“不明障碍物”兜底
+      if (obj.score >= 0.35 && area >= 0.03 && centerX > 0.15 && centerX < 0.85 && centerY > 0.25) {
+        obj.label = '不明障碍物';
+        validObjects.push(obj);
       }
     }
 
-    const isAreaGrowingFast = (growthRate > 0.3 && currentArea > 0.08);
-    let currentDangerCount = 0;
-
-    const isDangerousTarget = ['人', '汽车', '自行车', '摩托车', '公交车', '卡车'].includes(obj.label);
-
-    if (isAreaGrowingFast && isDangerousTarget) {
-      currentDangerCount = previousDangerCount + 1;
-      const lastDangerTime = this.dangerHistory.get(trackKey) || 0;
-      const canWarn = now - lastDangerTime > 5000;
-
-      if (currentDangerCount >= 2 && canWarn && !hasDanger) {
-        let pos = centerX < 0.33 ? '左前方' : (centerX > 0.67 ? '右前方' : '正前方');
-        dangerSpeech = `警告！${pos}有${obj.label}快速靠近，请注意安全`;
-        this.dangerHistory.set(trackKey, now);
-        hasDanger = true;
-        currentDangerCount = 0;
-      }
+    if (validObjects.length === 0) {
+      this.processQueue();
+      return;
     }
 
-    const stateMap = new Map<string, number>();
-    stateMap.set('area', currentArea);
-    stateMap.set('time', now);
-    stateMap.set('dangerCount', currentDangerCount);
-    this.lastObjectState.set(trackKey, stateMap);
-  }
+    // 冲撞检测
+    let hasDanger = false;
+    let dangerSpeech = '';
 
-  if (hasDanger) {
-    this.handleDanger(dangerSpeech);
-    return;
-  }
+    for (let i = 0; i < validObjects.length; i++) {
+      const obj = validObjects[i];
+      const currentArea = obj.box.width * obj.box.height;
+      const centerX = obj.box.left + obj.box.width / 2;
+      const posX = centerX < 0.33 ? 'L' : (centerX > 0.67 ? 'R' : 'C');
+      const trackKey = `${obj.label}_${posX}`;
 
-  // 入队逻辑
-  for (let i = 0; i < validObjects.length; i++) {
-    const obj = validObjects[i];
-    const key = this.getSpeechKey(obj); // 统一调用
+      const lastState = this.lastObjectState.get(trackKey);
+      let growthRate = 0;
+      let previousDangerCount = 0;
 
-    let inQueue = false;
-    for (let j = 0; j < this.speakQueue.length; j++) {
-      const qObj = this.speakQueue[j];
-      if (this.getSpeechKey(qObj) === key) { // 统一比较
-        inQueue = true;
-        break;
+      if (lastState && this.isPhoneStable) {
+        const timeDiff = now - (lastState.get('time') || 0);
+        if (timeDiff > 0 && timeDiff < 1000) {
+          const lastArea = lastState.get('area') || 0.01;
+          growthRate = (Math.sqrt(currentArea) - Math.sqrt(lastArea)) / Math.sqrt(lastArea);
+          previousDangerCount = lastState.get('dangerCount') || 0;
+        }
       }
+
+      const isAreaGrowingFast = (growthRate > 0.3 && currentArea > 0.08);
+      let currentDangerCount = 0;
+      const isDangerousTarget = ['人', '汽车', '自行车', '摩托车', '公交车', '卡车'].includes(obj.label);
+
+      if (isAreaGrowingFast && isDangerousTarget) {
+        currentDangerCount = previousDangerCount + 1;
+        const lastDangerTime = this.dangerHistory.get(trackKey) || 0;
+        const canWarn = now - lastDangerTime > 5000;
+
+        if (currentDangerCount >= 2 && canWarn && !hasDanger) {
+          const pos = centerX < 0.33 ? '左前方' : (centerX > 0.67 ? '右前方' : '正前方');
+          dangerSpeech = `警告！${pos}有${obj.label}快速靠近，请注意安全`;
+          this.dangerHistory.set(trackKey, now);
+          hasDanger = true;
+          currentDangerCount = 0;
+        }
+      }
+
+      const stateMap = new Map<string, number>();
+      stateMap.set('area', currentArea);
+      stateMap.set('time', now);
+      stateMap.set('dangerCount', currentDangerCount);
+      this.lastObjectState.set(trackKey, stateMap);
     }
 
-    const lastSpoken = this.spokenHistory.get(key) || 0;
+    if (hasDanger) {
+      this.handleDanger(dangerSpeech);
+      return;
+    }
 
-    if (!inQueue && (now - lastSpoken > 8000)) {
-      // 【修复日志问题】先保存原类别再改名
-      if (obj.label !== '不明障碍物') {
-        const pos = this.getObjectZone(obj) === 'L' ? '左前方' : (this.getObjectZone(obj) === 'R' ? '右前方' : '正前方');
+    // 入队
+    for (let i = 0; i < validObjects.length; i++) {
+      const obj = validObjects[i];
+      const key = this.getSpeechKey(obj);
+
+      let inQueue = false;
+      for (let j = 0; j < this.speakQueue.length; j++) {
+        if (this.getSpeechKey(this.speakQueue[j]) === key) {
+          inQueue = true;
+          break;
+        }
+      }
+
+      const lastSpoken = this.spokenHistory.get(key) || 0;
+      if (!inQueue && (now - lastSpoken > 8000)) {
+        const zone = this.getObjectZone(obj);
+        const pos = zone === 'L' ? '左前方' : (zone === 'R' ? '右前方' : '正前方');
         obj.speechText = `${pos}有${obj.label}`;
-      } else {
-        // 如果是兜底逻辑刚刚改过名字的，日志直接打印兜底来源
-        const pos = this.getObjectZone(obj) === 'L' ? '左前方' : (this.getObjectZone(obj) === 'R' ? '右前方' : '正前方');
-        obj.speechText = `${pos}有不明障碍物`;
+        obj.queuedAt = now;
+        this.speakQueue.push(obj);
       }
-
-      obj.queuedAt = now;
-      this.speakQueue.push(obj);
     }
+
+    this.speakQueue.sort((a, b) => {
+      const diff = this.getObjectPriority(b) - this.getObjectPriority(a);
+      if (diff !== 0) return diff;
+      return b.score - a.score;
+    });
+
+    if (this.speakQueue.length > 3) {
+      this.speakQueue = this.speakQueue.slice(0, 3);
+    }
+
+    this.processQueue();
   }
-
-  this.speakQueue.sort((a, b) => {
-    const diff = this.getObjectPriority(b) - this.getObjectPriority(a);
-    if (diff !== 0) return diff;
-    return b.score - a.score;
-  });
-
-  if (this.speakQueue.length > 3) {
-    this.speakQueue = this.speakQueue.slice(0, 3);
-  }
-
-  this.processQueue();
-}
 
   private processQueue(): void {
     const now = Date.now();
@@ -715,7 +696,7 @@ onObjectDetected(modelObjects: DetectedObject[]): void {
         Column() {
           Row() {
             Column().width(10).height(10).backgroundColor(AppColors.sageLight).borderRadius(5)
-            Text('正在识别中').fontSize(15).fontColor(AppColors.white).margin({ left: 8 })
+            Text('正在检测障碍物').fontSize(15).fontColor(AppColors.white).margin({ left: 8 })
           }.backgroundColor(AppColors.overlay).padding({ left: 16, right: 18, top: 9, bottom: 9 }).borderRadius(20).margin({ top: 54 }).accessibilityGroup(true)
           Blank()
           Column() {
@@ -758,7 +739,7 @@ onObjectDetected(modelObjects: DetectedObject[]): void {
         Column() {
           Column() {
             Text('探步').fontSize(40).fontWeight(FontWeight.Bold).fontColor(AppColors.ink).letterSpacing(4)
-            Text('智能视觉辅助').fontSize(16).fontColor(AppColors.ink).letterSpacing(6).margin({ top: 10 })
+            Text('实时避障 · 语音提示').fontSize(16).fontColor(AppColors.ink).letterSpacing(6).margin({ top: 10 })
           }.margin({ top: 52 })
           Blank()
           BreathingCircle()
@@ -848,7 +829,7 @@ onObjectDetected(modelObjects: DetectedObject[]): void {
           Text('简单三步开始使用').fontSize(16).fontColor(AppColors.ink).width('100%').margin({ top: 12, bottom: 24 })
           this.buildHelpCard('01', '打开应用', '启动探步后，应用进入待机模式。')
           this.buildHelpCard('02', '轻触屏幕任意位置', '即可进入识别模式。')
-          this.buildHelpCard('03', '听取语音提示', '应用会识别环境并通过语音告诉你周围的目标。')
+          this.buildHelpCard('03', '听取语音提示', '应用会检测前方障碍物并通过语音提醒你避让。')
 
           Column() {
             Row() {
